@@ -1,386 +1,479 @@
 #!/usr/bin/env python3
-"""Wordless picture: proud cat beside an obvious mess. Deterministic PIL."""
-import math, os, random, sys
-from PIL import Image, ImageDraw, ImageFilter
+"""Wordless storybook illustration drawn with a small stdlib rasterizer.
 
+A proud orange tabby sits centre-frame pretending nothing happened, while an
+overturned flowerpot, spilled soil, an uprooted plant, a tipped coffee cup
+and a muddy pawprint trail tell the real story.  No text is drawn anywhere.
+
+Rendering is done at 2x and box-downsampled to 1024x1024 for smooth edges.
+Only the Python standard library is used.
+"""
+
+import math
+import os
+import struct
+import sys
+import zlib
+
+OUT = 1024
 SS = 2
-W = 1024
-img = Image.new("RGBA", (W * SS, W * SS), (0, 0, 0, 255))
-d = ImageDraw.Draw(img, "RGBA")
-rnd = random.Random(588862)
+W = OUT * SS
+H = OUT * SS
 
-def P(p): return (p[0] * SS, p[1] * SS)
-def B(b): return tuple(v * SS for v in b)
-def ell(b, **k): d.ellipse(B(b), **k)
-def rect(b, **k): d.rectangle(B(b), **k)
-def line(pts, fill, width=3): d.line([P(p) for p in pts], fill=fill, width=int(width * SS), joint="curve")
-def poly(pts, **k): d.polygon([P(p) for p in pts], **k)
-def arc(b, a0, a1, fill, width=3): d.arc(B(b), a0, a1, fill=fill, width=int(width * SS))
-def pieslice(b, a0, a1, **k): d.pieslice(B(b), a0, a1, **k)
 
-def smooth(pts, closed=True, steps=10):
-    pts = list(pts); out = []
-    n = len(pts)
-    rng = range(n) if closed else range(n - 1)
-    for i in rng:
-        p0 = pts[(i - 1) % n] if closed else pts[max(i - 1, 0)]
-        p1 = pts[i]; p2 = pts[(i + 1) % n] if closed else pts[i + 1]
-        p3 = pts[(i + 2) % n] if closed else pts[min(i + 2, n - 1)]
-        for j in range(steps):
-            t = j / steps; t2 = t * t; t3 = t2 * t
-            out.append(tuple(0.5 * ((2 * p1[c]) + (-p0[c] + p2[c]) * t +
-                        (2 * p0[c] - 5 * p1[c] + 4 * p2[c] - p3[c]) * t2 +
-                        (-p0[c] + 3 * p1[c] - 3 * p2[c] + p3[c]) * t3) for c in (0, 1)))
+# --------------------------------------------------------------------------
+# Raster canvas: RGB bytearray, scanline-span fills, alpha blending.
+# All public coordinates are in final-image (1024) units.
+# --------------------------------------------------------------------------
+class Canvas:
+    def __init__(self):
+        self.buf = bytearray(W * H * 3)
+
+    def _span(self, y, x0, x1, color, alpha=255):
+        if y < 0 or y >= H:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= W:
+            x1 = W - 1
+        if x1 < x0:
+            return
+        base = (y * W + x0) * 3
+        n = x1 - x0 + 1
+        if alpha >= 255:
+            self.buf[base:base + n * 3] = bytes(color) * n
+        else:
+            inv = 255 - alpha
+            r, g, b = color
+            buf = self.buf
+            for i in range(base, base + n * 3, 3):
+                buf[i] = (r * alpha + buf[i] * inv) // 255
+                buf[i + 1] = (g * alpha + buf[i + 1] * inv) // 255
+                buf[i + 2] = (b * alpha + buf[i + 2] * inv) // 255
+
+    @staticmethod
+    def _s(v):
+        return int(round(v * SS))
+
+    def rect(self, x, y, w, h, color, alpha=255):
+        x0, x1 = self._s(x), self._s(x + w) - 1
+        for yy in range(self._s(y), self._s(y + h)):
+            self._span(yy, x0, x1, color, alpha)
+
+    def vgrad(self, x, y, w, h, top, bottom):
+        rows = self._s(h)
+        x0, x1 = self._s(x), self._s(x + w) - 1
+        y0 = self._s(y)
+        for i in range(rows):
+            t = i / max(1, rows - 1)
+            c = tuple(int(top[k] + (bottom[k] - top[k]) * t) for k in range(3))
+            self._span(y0 + i, x0, x1, c)
+
+    def ellipse(self, cx, cy, rx, ry, color, alpha=255):
+        cx, cy, rx, ry = self._s(cx), self._s(cy), self._s(rx), self._s(ry)
+        if rx <= 0 or ry <= 0:
+            return
+        for yy in range(cy - ry, cy + ry + 1):
+            t = (yy - cy) / ry
+            dx = int(rx * math.sqrt(max(0.0, 1.0 - t * t)))
+            self._span(yy, cx - dx, cx + dx, color, alpha)
+
+    def polygon(self, pts, color, alpha=255):
+        sp = [(self._s(x), self._s(y)) for x, y in pts]
+        ys = [p[1] for p in sp]
+        for yy in range(min(ys), max(ys) + 1):
+            nodes = []
+            for i in range(len(sp)):
+                x1, y1 = sp[i]
+                x2, y2 = sp[(i + 1) % len(sp)]
+                if (y1 <= yy < y2) or (y2 <= yy < y1):
+                    nodes.append(x1 + (yy - y1) * (x2 - x1) / (y2 - y1))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self._span(yy, int(math.ceil(nodes[i])),
+                           int(math.floor(nodes[i + 1])), color, alpha)
+
+    def line(self, x1, y1, x2, y2, width, color, alpha=255):
+        dist = math.hypot(x2 - x1, y2 - y1)
+        steps = max(1, int(dist / max(1.5, width * 0.35)))
+        r = width / 2.0
+        for i in range(steps + 1):
+            t = i / steps
+            self.ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
+                          r, r, color, alpha)
+
+    def polyline(self, pts, width, color, alpha=255, close=False):
+        seq = list(pts) + ([pts[0]] if close else [])
+        for i in range(len(seq) - 1):
+            self.line(seq[i][0], seq[i][1], seq[i + 1][0], seq[i + 1][1],
+                      width, color, alpha)
+
+    def curve(self, p0, p1, p2, width, color, alpha=255):
+        pts = []
+        for i in range(25):
+            t = i / 24
+            u = 1 - t
+            pts.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                        u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+        self.polyline(pts, width, color, alpha)
+
+    def ellipse_outline(self, cx, cy, rx, ry, width, color, alpha=255,
+                        start=0.0, end=360.0):
+        pts = []
+        n = max(8, int(abs(end - start) / 4))
+        for i in range(n + 1):
+            a = math.radians(start + (end - start) * i / n)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polyline(pts, width, color, alpha)
+
+    def rot_ellipse(self, cx, cy, rx, ry, deg, color, alpha=255):
+        a = math.radians(deg)
+        ca, sa = math.cos(a), math.sin(a)
+        pts = []
+        for i in range(48):
+            t = 2 * math.pi * i / 48
+            ex, ey = rx * math.cos(t), ry * math.sin(t)
+            pts.append((cx + ex * ca - ey * sa, cy + ex * sa + ey * ca))
+        self.polygon(pts, color, alpha)
+
+    def leaf(self, cx, cy, length, width, deg, color, vein):
+        a = math.radians(deg)
+        ca, sa = math.cos(a), math.sin(a)
+        pts = []
+        for i in range(21):
+            t = i / 20
+            ex = (t - 0.5) * length
+            ey = -math.sin(math.pi * t) * width / 2
+            pts.append((cx + ex * ca - ey * sa, cy + ex * sa + ey * ca))
+        for i in range(20, -1, -1):
+            t = i / 20
+            ex = (t - 0.5) * length
+            ey = math.sin(math.pi * t) * width / 2
+            pts.append((cx + ex * ca - ey * sa, cy + ex * sa + ey * ca))
+        self.polygon(pts, color)
+        tip = (cx + length / 2 * ca, cy + length / 2 * sa)
+        base = (cx - length / 2 * ca, cy - length / 2 * sa)
+        self.line(base[0], base[1], tip[0], tip[1], 3, vein)
+
+
+# --------------------------------------------------------------------------
+# Palette
+# --------------------------------------------------------------------------
+WALL_T = (250, 238, 214)
+WALL_B = (238, 216, 178)
+PANEL = (222, 198, 158)
+SUN = (252, 244, 205)
+FLOOR_T = (176, 116, 72)
+FLOOR_B = (138, 84, 48)
+PLANK = (112, 66, 38)
+RUG = (62, 138, 140)
+RUG_IN = (84, 160, 158)
+INK = (92, 52, 30)
+CAT = (232, 138, 56)
+CAT_D = (198, 102, 34)
+CAT_L = (246, 168, 88)
+CREAM = (253, 243, 226)
+PINK = (244, 166, 170)
+NOSE = (232, 110, 128)
+GREEN_EYE = (62, 150, 84)
+LEAF = (66, 168, 84)
+LEAF_D = (38, 120, 58)
+TERRA = (196, 102, 62)
+TERRA_D = (158, 74, 42)
+TERRA_L = (222, 138, 92)
+SOIL = (84, 56, 36)
+SOIL_D = (58, 38, 24)
+COFFEE = (96, 58, 34)
+WHITE = (252, 250, 246)
+TEAL = (44, 140, 150)
+FLOWER = (246, 140, 172)
+FLOWER_C = (250, 205, 80)
+FRAME = (128, 84, 50)
+SKY = (178, 226, 232)
+FISH = (240, 140, 80)
+SHADOW = (70, 44, 28)
+
+
+def flower(cv, cx, cy, r):
+    for i in range(6):
+        a = math.radians(i * 60 + 15)
+        cv.ellipse(cx + r * 0.72 * math.cos(a), cy + r * 0.72 * math.sin(a),
+                   r * 0.58, r * 0.58, FLOWER)
+    cv.ellipse(cx, cy, r * 0.5, r * 0.5, FLOWER_C)
+
+
+def pawprint(cv, cx, cy, s, deg):
+    a = math.radians(deg)
+    ca, sa = math.cos(a), math.sin(a)
+
+    def place(dx, dy, rx, ry):
+        cv.rot_ellipse(cx + dx * ca - dy * sa, cy + dx * sa + dy * ca,
+                       rx, ry, deg, SOIL_D, alpha=215)
+
+    place(0, 6 * s, 15 * s, 12 * s)
+    place(-16 * s, -10 * s, 6.5 * s, 8.5 * s)
+    place(0, -15 * s, 6.5 * s, 8.5 * s)
+    place(16 * s, -10 * s, 6.5 * s, 8.5 * s)
+
+
+def draw():
+    cv = Canvas()
+
+    # --- room -------------------------------------------------------------
+    cv.vgrad(0, 0, 1024, 700, WALL_T, WALL_B)
+    cv.polygon([(90, 0), (430, 0), (640, 700), (250, 700)], SUN, alpha=90)
+    for x in (128, 896):
+        cv.line(x, 0, x, 686, 3, PANEL)
+    cv.rect(0, 684, 1024, 22, (250, 244, 230))
+    cv.line(0, 706, 1024, 706, 4, PANEL)
+    cv.vgrad(0, 706, 1024, 318, FLOOR_T, FLOOR_B)
+    for y in (752, 812, 884, 962):
+        cv.line(0, y, 1024, y, 4, PLANK)
+    for x, y0, y1 in ((150, 706, 812), (420, 752, 884), (700, 706, 812),
+                      (930, 812, 962), (90, 884, 1024), (560, 884, 1024),
+                      (830, 962, 1024)):
+        cv.line(x, y0, x - 14, y1, 4, PLANK)
+
+    # crooked fish picture, top right
+    cv.line(716, 42, 676, 92, 3, INK)
+    cv.line(716, 42, 842, 82, 3, INK)
+    cv.ellipse(716, 42, 7, 7, INK)
+    cv.polygon([(668, 88), (866, 66), (880, 224), (682, 248)], FRAME)
+    cv.polygon([(688, 106), (846, 88), (856, 206), (700, 228)], SKY)
+    cv.rot_ellipse(762, 156, 58, 30, -6, FISH)
+    cv.polygon([(812, 156), (844, 128), (842, 184)], FISH)
+    cv.ellipse(728, 148, 6, 6, INK)
+
+    # rug + soft shadows
+    cv.ellipse(452, 918, 392, 58, RUG)
+    cv.ellipse(452, 914, 348, 46, RUG_IN)
+    cv.ellipse(452, 922, 262, 40, SHADOW, alpha=70)
+    cv.ellipse(828, 884, 168, 34, SHADOW, alpha=70)
+    cv.ellipse(150, 912, 132, 34, SHADOW, alpha=80)
+
+    # --- tipped coffee cup, left ------------------------------------------
+    cv.ellipse(148, 908, 124, 30, COFFEE)
+    cv.ellipse(96, 900, 44, 16, COFFEE)
+    cv.ellipse_outline(48, 848, 25, 34, 11, WHITE)
+    cv.ellipse_outline(48, 848, 25, 34, 4, (205, 198, 188))
+    cv.polygon([(56, 806), (178, 792), (190, 884), (68, 896)], WHITE)
+    cv.polygon([(56, 806), (178, 792), (182, 824), (62, 838)],
+               (238, 232, 222))
+    cv.ellipse(184, 838, 29, 48, TEAL)
+    cv.ellipse(186, 838, 20, 38, COFFEE)
+    cv.leaf(112, 850, 42, 24, -25, TEAL, WHITE)
+    cv.curve((76, 812), (124, 802), (170, 800), 4, (205, 198, 188))
+
+    # --- uprooted plant behind / beside the pot ---------------------------
+    cv.curve((730, 780), (668, 720), (646, 650), 9, LEAF_D)
+    cv.curve((736, 796), (690, 812), (640, 842), 8, LEAF_D)
+    cv.leaf(640, 640, 118, 58, -58, LEAF, LEAF_D)
+    cv.leaf(664, 718, 104, 52, -16, LEAF, LEAF_D)
+    cv.leaf(852, 638, 100, 50, -30, LEAF, LEAF_D)
+    cv.leaf(716, 664, 72, 40, 58, LEAF, LEAF_D)
+    cv.line(736, 700, 738, 640, 8, LEAF_D)
+    flower(cv, 740, 612, 34)
+
+    # --- overturned terracotta pot, right ---------------------------------
+    cv.ellipse(806, 888, 196, 40, SOIL)
+    cv.ellipse(712, 874, 92, 30, SOIL)
+    # tapered pot body lying on its side: wide mouth left, flat base right
+    cv.polygon([(726, 686), (918, 672), (958, 716), (958, 836),
+                (914, 876), (726, 866)], TERRA)
+    cv.ellipse(938, 774, 34, 102, TERRA)
+    cv.ellipse_outline(938, 774, 34, 102, 5, TERRA_D)
+    cv.polyline([(726, 686), (918, 672)], 5, TERRA_D)
+    cv.polyline([(726, 866), (914, 876)], 5, TERRA_D)
+    cv.rot_ellipse(848, 720, 92, 34, 2, TERRA_L)
+    cv.ellipse(722, 776, 46, 96, TERRA_L)
+    cv.ellipse_outline(722, 776, 46, 96, 6, TERRA_D)
+    cv.ellipse(722, 776, 32, 76, (74, 44, 30))
+    cv.ellipse(722, 776, 20, 55, (48, 30, 20))
+    # crack zig-zag on the pot body
+    cv.polyline([(858, 706), (838, 748), (872, 782), (846, 826)],
+                5, TERRA_D)
+    # broken shard in front of the pot
+    cv.polygon([(918, 900), (982, 872), (1002, 918), (946, 940)], TERRA)
+    cv.polyline([(918, 900), (982, 872), (1002, 918), (946, 940)],
+                4, TERRA_D, close=True)
+    cv.line(946, 906, 978, 894, 4, TERRA_D)
+
+    # spilled soil clumps (fixed scatter, deterministic)
+    clumps = [(660, 896, 15), (706, 916, 19), (762, 900, 13), (820, 922, 21),
+              (884, 904, 14), (936, 928, 17), (986, 900, 12), (640, 928, 11),
+              (730, 946, 14), (856, 950, 15), (954, 958, 12), (690, 862, 10),
+              (790, 868, 12), (902, 862, 10)]
+    for x, y, r in clumps:
+        cv.ellipse(x, y, r, r * 0.72, SOIL_D)
+        cv.ellipse(x - r * 0.3, y - r * 0.3, r * 0.35, r * 0.25, SOIL)
+
+    # sprawled stem + fallen flower in front of the pot
+    cv.curve((724, 820), (700, 884), (742, 918), 8, LEAF_D)
+    cv.leaf(884, 936, 72, 38, 18, LEAF, LEAF_D)
+    flower(cv, 776, 928, 30)
+
+    # --- the cat ------------------------------------------------------------
+    # tail wrapping around the base, tip in front
+    cv.curve((640, 828), (700, 918), (560, 946), 58, INK)
+    cv.curve((640, 828), (700, 918), (560, 946), 48, CAT)
+    cv.curve((300, 850), (330, 936), (560, 946), 58, INK)
+    cv.curve((300, 850), (330, 936), (560, 946), 48, CAT)
+    for x in (392, 470, 548):
+        cv.curve((x, 918), (x + 8, 936), (x, 952), 9, CAT_D)
+
+    # haunches and puffed chest
+    cv.ellipse(452, 738, 218, 208, CAT)
+    cv.ellipse_outline(452, 738, 218, 208, 5, CAT_D)
+    cv.ellipse(272, 800, 66, 108, CAT)
+    cv.ellipse(632, 800, 66, 108, CAT)
+    cv.ellipse(452, 706, 112, 192, CREAM)
+
+    # front legs, planted primly
+    for lx in (352, 512):
+        cv.polygon([(lx, 646), (lx + 76, 646), (lx + 82, 872),
+                    (lx - 4, 872)], CAT)
+        cv.polyline([(lx, 646), (lx - 4, 872)], 5, CAT_D)
+        cv.polyline([(lx + 76, 646), (lx + 82, 872)], 5, CAT_D)
+        for sy in (716, 772):
+            cv.curve((lx + 12, sy), (lx + 40, sy + 20), (lx + 68, sy),
+                     8, CAT_D)
+    # paws
+    cv.ellipse(368, 888, 58, 30, CREAM)
+    cv.ellipse_outline(368, 888, 58, 30, 4, CAT_D)
+    cv.ellipse(540, 888, 58, 30, CREAM)
+    cv.ellipse_outline(540, 888, 58, 30, 4, CAT_D)
+    for tx in (348, 384):
+        cv.line(tx, 876, tx, 896, 4, CAT_D)
+    # muddy right paw (viewer's right): the smoking gun
+    for x, y, r in ((556, 878, 13), (578, 892, 11), (540, 898, 10),
+                    (566, 906, 8)):
+        cv.ellipse(x, y, r, r * 0.75, SOIL_D)
+    # leaf stuck to the chest fur
+    cv.leaf(344, 622, 72, 44, -38, LEAF, LEAF_D)
+
+    # ears
+    cv.polygon([(292, 286), (318, 118), (420, 222)], CAT)
+    cv.polygon([(612, 286), (586, 118), (484, 222)], CAT)
+    cv.polyline([(292, 286), (318, 118), (420, 222)], 5, CAT_D)
+    cv.polyline([(612, 286), (586, 118), (484, 222)], 5, CAT_D)
+    cv.polygon([(318, 262), (334, 162), (392, 226)], PINK)
+    cv.polygon([(586, 262), (570, 162), (512, 226)], PINK)
+
+    # cheek tufts
+    cv.polygon([(262, 356), (196, 396), (268, 416)], CAT)
+    cv.polygon([(270, 424), (204, 462), (282, 474)], CAT)
+    cv.polygon([(642, 356), (708, 396), (636, 416)], CAT)
+    cv.polygon([(634, 424), (700, 462), (622, 474)], CAT)
+
+    # head
+    cv.ellipse(452, 362, 206, 168, CAT)
+    cv.ellipse_outline(452, 362, 206, 168, 5, CAT_D)
+    # forehead + cheek stripes
+    for x in (398, 452, 506):
+        cv.line(x, 206, x, 246, 11, CAT_D)
+    cv.line(272, 372, 318, 384, 10, CAT_D)
+    cv.line(632, 372, 586, 384, 10, CAT_D)
+    # serene raised brows
+    cv.curve((318, 300), (356, 282), (398, 298), 7, CAT_D)
+    cv.curve((506, 298), (548, 282), (586, 300), 7, CAT_D)
+
+    # muzzle
+    cv.ellipse(452, 452, 108, 74, CREAM)
+
+    # half-lidded eyes, pupils slid left, away from the wreckage
+    for ex in (366, 538):
+        cv.ellipse(ex, 356, 47, 34, WHITE)
+        cv.ellipse(ex - 18, 362, 20, 24, GREEN_EYE)
+        cv.ellipse(ex - 20, 362, 8, 17, INK)
+        cv.ellipse(ex - 26, 350, 5, 5, WHITE)
+        # heavy lid covering the top half
+        cv.polygon([(ex - 50, 356), (ex - 34, 322), (ex + 34, 322),
+                    (ex + 50, 356), (ex + 30, 348), (ex - 30, 348)], CAT)
+        cv.curve((ex - 48, 352), (ex, 334), (ex + 48, 352), 7, INK)
+        cv.curve((ex - 40, 378), (ex, 392), (ex + 40, 378), 4, CAT_D)
+
+    # nose and smug little mouth, hitched up on one side
+    cv.polygon([(430, 424), (474, 424), (452, 448)], NOSE)
+    cv.line(452, 448, 452, 464, 5, INK)
+    cv.curve((452, 464), (430, 486), (404, 476), 6, INK)
+    cv.curve((452, 464), (478, 490), (508, 470), 6, INK)
+
+    # whiskers
+    for y0, y1 in ((428, 410), (452, 452), (476, 494)):
+        cv.line(356, y0, 208, y1, 4, WHITE)
+        cv.line(548, y0, 696, y1, 4, WHITE)
+
+    # leaf perched on the head, worn like a hat
+    cv.leaf(492, 176, 118, 62, -24, LEAF, LEAF_D)
+    cv.line(442, 198, 424, 216, 5, LEAF_D)
+
+    # --- muddy pawprint trail: pot -> cat ----------------------------------
+    pawprint(cv, 700, 954, 1.2, -18)
+    pawprint(cv, 618, 978, 1.15, 14)
+    pawprint(cv, 548, 954, 1.05, -12)
+    cv.leaf(368, 956, 62, 34, 12, LEAF, LEAF_D)
+    cv.leaf(606, 930, 58, 32, -14, LEAF, LEAF_D)
+
+    return cv
+
+
+def downsample(cv):
+    src = cv.buf
+    out = bytearray(OUT * OUT * 3)
+    stride = W * 3
+    for y in range(OUT):
+        r0 = (2 * y) * stride
+        r1 = r0 + stride
+        o = y * OUT * 3
+        for x in range(OUT):
+            i = x * 6
+            j = o + x * 3
+            out[j] = (src[r0 + i] + src[r0 + i + 3] +
+                      src[r1 + i] + src[r1 + i + 3] + 2) // 4
+            out[j + 1] = (src[r0 + i + 1] + src[r0 + i + 4] +
+                          src[r1 + i + 1] + src[r1 + i + 4] + 2) // 4
+            out[j + 2] = (src[r0 + i + 2] + src[r0 + i + 5] +
+                          src[r1 + i + 2] + src[r1 + i + 5] + 2) // 4
     return out
 
-def spoly(pts, **k): poly(smooth(pts), **k)
-def sline(pts, fill, width=3): line(smooth(pts, closed=False, steps=12), fill, width)
 
-def soft_ellipse(box, fill, alpha=90, blur=14):
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(layer).ellipse(B(box), fill=fill + (alpha,))
-    img.alpha_composite(layer.filter(ImageFilter.GaussianBlur(blur * SS)))
+def write_png(path, rgb):
+    raw = bytearray()
+    row = OUT * 3
+    for y in range(OUT):
+        raw.append(0)
+        raw += rgb[y * row:(y + 1) * row]
 
-def leaf(cx, cy, ang, length, width, fill, vein=(38, 92, 52, 255)):
-    a = math.radians(ang); ux, uy = math.cos(a), math.sin(a); vx, vy = -uy, ux
-    pts = []
-    for i in range(21):
-        t = i / 20; w = math.sin(math.pi * t) ** 0.75 * width
-        pts.append((cx + ux * length * (t - .5) + vx * w, cy + uy * length * (t - .5) + vy * w))
-    for i in range(20, -1, -1):
-        t = i / 20; w = math.sin(math.pi * t) ** 0.75 * width
-        pts.append((cx + ux * length * (t - .5) - vx * w, cy + uy * length * (t - .5) - vy * w))
-    poly(pts, fill=fill)
-    line([(cx - ux * length * .46, cy - uy * length * .46),
-          (cx + ux * length * .46, cy + uy * length * .46)], vein, 3)
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
 
-# ---------- room ----------
-for y in range(W):
-    t = y / W
-    if y < 700:  # warm cream wall, lighter low
-        col = tuple(int(a + (b - a) * (y / 700)) for a, b in zip((246, 222, 190), (252, 238, 214)))
-    else:        # wooden floor
-        col = tuple(int(a + (b - a) * ((y - 700) / 324)) for a, b in zip((196, 138, 92), (158, 102, 64)))
-    d.rectangle([0, y * SS, W * SS, (y + 1) * SS], fill=col + (255,))
-# wall panel lines + baseboard
-for x in (128, 896):
-    line([(x, 0), (x, 700)], (232, 204, 168, 160), 4)
-rect((0, 684, 1024, 716), fill=(255, 248, 232, 255))
-line([(0, 684), (1024, 684)], (214, 182, 142, 255), 4)
-line([(0, 716), (1024, 716)], (140, 92, 58, 255), 4)
-# floor planks (perspective-ish)
-for i, y in enumerate((758, 812, 874, 944)):
-    line([(0, y), (1024, y)], (138, 90, 56, 170), 4)
-for x, y0 in ((90, 716), (330, 716), (610, 716), (880, 716)):
-    line([(x, y0), (x - 70, 1024)], (146, 96, 60, 120), 4)
-for _ in range(90):  # wood grain flecks
-    x = rnd.uniform(0, 1024); y = rnd.uniform(724, 1010); ln = rnd.uniform(18, 70)
-    line([(x, y), (x + ln, y + rnd.uniform(-2, 2))], (172, 116, 72, 90), 2)
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", OUT, OUT, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
+           chunk(b"IEND", b""))
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(png)
 
-# crooked picture frame on wall (more evidence) with a little fish, no text
-fx, fy, fw, fh, tilt = 770, 150, 196, 150, 0.10
-def rot(px, py, cx, cy, a):
-    return (cx + (px - cx) * math.cos(a) - (py - cy) * math.sin(a),
-            cy + (px - cx) * math.sin(a) + (py - cy) * math.cos(a))
-corners = [rot(x, y, fx, fy, tilt) for x, y in
-           [(fx - fw/2, fy - fh/2), (fx + fw/2, fy - fh/2), (fx + fw/2, fy + fh/2), (fx - fw/2, fy + fh/2)]]
-soft_ellipse((fx - 105, fy - 70, fx + 115, fy + 92), (120, 84, 52), 55, 12)
-poly(corners, fill=(146, 96, 58, 255))
-inner = [rot(x, y, fx, fy, tilt) for x, y in
-         [(fx - fw/2 + 16, fy - fh/2 + 16), (fx + fw/2 - 16, fy - fh/2 + 16),
-          (fx + fw/2 - 16, fy + fh/2 - 16), (fx - fw/2 + 16, fy + fh/2 - 16)]]
-poly(inner, fill=(188, 224, 222, 255))
-# fish inside frame
-fcx, fcy = fx - 6, fy + 4
-fish = [rot(fcx + dx, fcy + dy, fx, fy, tilt) for dx, dy in
-        [(-58, 0), (-28, -26), (24, -24), (48, 0), (24, 24), (-28, 26)]]
-spoly(fish, fill=(240, 140, 84, 255))
-tail = [rot(fcx + dx, fcy + dy, fx, fy, tilt) for dx, dy in [(44, 0), (72, -24), (72, 24)]]
-poly(tail, fill=(222, 112, 62, 255))
-ex, ey = rot(fcx - 34, fcy - 6, fx, fy, tilt)
-ell((ex - 6, ey - 6, ex + 6, ey + 6), fill=(52, 44, 40, 255))
-# nail + dangling string
-ell((fx - 70, fy - 118, fx - 56, fy - 104), fill=(110, 84, 60, 255))
-line([(fx - 63, fy - 108), (fx - 92, fy - 72)], (150, 118, 84, 255), 3)
-line([(fx - 63, fy - 108), (fx + 66, fy - 60)], (150, 118, 84, 140), 3)
 
-# sunbeam from upper left (soft, narrow)
-_beam = Image.new("RGBA", img.size, (0, 0, 0, 0)); _bd = ImageDraw.Draw(_beam)
-_bd.polygon([P(p) for p in [(0, 0), (250, 0), (560, 716), (90, 716)]], fill=(255, 244, 196, 66))
-img.alpha_composite(_beam.filter(ImageFilter.GaussianBlur(26 * SS)))
+def output_path(argv):
+    if len(argv) > 1 and argv[1]:
+        return argv[1]
+    env = os.environ.get("OUTPUT_PATH")
+    if env:
+        return env
+    folder = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if folder:
+        return os.path.join(folder, "entry.png")
+    return "/output/entry.png"
 
-# rug
-soft_ellipse((92, 742, 952, 990), (90, 58, 36), 80, 16)
-ell((104, 736, 944, 984), fill=(94, 148, 138, 255))
-ell((138, 756, 910, 964), fill=(116, 168, 154, 255))
-ell((196, 782, 852, 938), fill=(128, 178, 162, 255))
-arc((138, 756, 910, 964), 0, 360, (238, 214, 170, 200), 5)
-for ang in range(0, 360, 24):  # rug dots
-    a = math.radians(ang)
-    x = 524 + math.cos(a) * 352; y = 860 + math.sin(a) * 88
-    ell((x - 7, y - 5, x + 7, y + 5), fill=(238, 214, 170, 190))
 
-# ---------- soil spill (under pot, right) ----------
-soft_ellipse((560, 806, 986, 946), (80, 50, 30), 85, 14)
-spoly([(596, 872), (650, 822), (724, 806), (806, 818), (884, 846), (936, 884),
-       (902, 918), (796, 934), (680, 928), (610, 908)], fill=(92, 60, 38, 255))
-spoly([(646, 866), (706, 832), (786, 832), (852, 858), (830, 892), (740, 904), (668, 894)],
-      fill=(116, 78, 48, 255))
-for _ in range(170):  # soil clumps / speckles
-    x = rnd.gauss(772, 118); y = rnd.gauss(874, 34)
-    if 560 < x < 970 and 800 < y < 945:
-        r = rnd.uniform(3, 11)
-        ell((x - r, y - r * .7, x + r, y + r * .7),
-            fill=rnd.choice([(70, 44, 28, 255), (132, 92, 56, 255), (104, 68, 42, 255), (152, 112, 70, 255)]))
-for _ in range(60):  # scattered crumbs trailing left
-    x = rnd.uniform(470, 700); y = rnd.uniform(848, 936); r = rnd.uniform(2, 6)
-    ell((x - r, y - r * .7, x + r, y + r * .7), fill=(104, 68, 42, 230))
+def main(argv):
+    write_png(output_path(argv), downsample(draw()))
+    return 0
 
-# pawprints in soil, walking away from the mess toward the cat
-def pawprint(cx, cy, ang, s, col=(66, 42, 26, 235)):
-    a = math.radians(ang); ux, uy = math.cos(a), math.sin(a); vx, vy = -uy, ux
-    def pt(dx, dy): return (cx + ux * dx * s + vx * dy * s, cy + uy * dx * s + vy * dy * s)
-    pad = [pt(math.cos(t) * 16, math.sin(t) * 12) for t in [i * math.pi / 8 for i in range(16)]]
-    poly(pad, fill=col)
-    for dx, dy in ((19, -19), (27, -7), (27, 7), (19, 19)):
-        tx, ty = pt(dx, dy); r = 7.5 * s
-        ell((tx - r, ty - r, tx + r, ty + r), fill=col)
-pawprint(648, 902, 168, 1.05)
-pawprint(578, 872, 190, 1.0)
-pawprint(520, 912, 165, 0.95)
-pawprint(714, 852, 150, 0.9, (66, 42, 26, 190))
 
-# ---------- overturned flowerpot (right) ----------
-# uprooted plant first (behind pot mouth): soil ball, roots, sprawled leaves
-spoly([(700, 792), (748, 762), (800, 776), (812, 816), (768, 844), (716, 836), (692, 816)],
-      fill=(84, 54, 34, 255))
-for i in range(14):  # roots
-    a = rnd.uniform(-2.6, -0.4); x0, y0 = 752 + rnd.uniform(-34, 34), 800 + rnd.uniform(-16, 16)
-    sline([(x0, y0), (x0 + math.cos(a) * 34, y0 + math.sin(a) * 30),
-           (x0 + math.cos(a) * 62 + rnd.uniform(-14, 14), y0 + math.sin(a) * 52)],
-          (196, 164, 116, 255), 3)
-for (sx, sy, ex, ey) in [(748, 786, 676, 700), (760, 780, 742, 672), (774, 786, 828, 692), (740, 794, 648, 758)]:
-    sline([(sx, sy), ((sx + ex) / 2 + 10, (sy + ey) / 2 - 16), (ex, ey)], (58, 128, 70, 255), 8)
-leaf(656, 688, -138, 104, 30, (76, 158, 84, 255))
-leaf(738, 652, -96, 112, 32, (92, 172, 92, 255))
-leaf(842, 680, -48, 104, 30, (66, 146, 78, 255))
-leaf(632, 752, 172, 92, 26, (86, 164, 88, 255))
-leaf(792, 716, -72, 84, 24, (104, 184, 100, 255))
-# one droopy flower
-for k in range(6):
-    a = math.radians(k * 60 + 18)
-    ell((738 + math.cos(a) * 20 - 17, 626 + math.sin(a) * 20 - 17,
-         738 + math.cos(a) * 20 + 17, 626 + math.sin(a) * 20 + 17), fill=(244, 150, 170, 255))
-ell((722, 610, 754, 642), fill=(250, 204, 84, 255))
-
-# pot body lying on its side, mouth facing left-down toward soil
-spoly([(742, 700), (862, 664), (948, 700), (952, 812), (884, 866), (782, 852), (730, 788)],
-      fill=(196, 96, 58, 255))
-spoly([(742, 700), (862, 664), (948, 700), (940, 748), (820, 726), (744, 748)],
-      fill=(220, 122, 74, 255))  # lit top
-spoly([(782, 852), (884, 866), (952, 812), (946, 842), (876, 890), (800, 880)],
-      fill=(158, 72, 42, 255))   # shaded underside
-# rim band + mouth opening
-ell((694, 682, 792, 856), fill=(228, 134, 84, 255))
-ell((706, 696, 782, 842), fill=(172, 78, 46, 255))
-ell((718, 712, 772, 826), fill=(74, 44, 28, 255))       # dark soil inside mouth
-ell((726, 724, 766, 782), fill=(98, 62, 38, 255))
-arc((694, 682, 792, 856), 100, 265, (250, 178, 128, 255), 7)  # rim highlight
-# base ring at far end + crack + highlight stripe
-arc((884, 682, 968, 848), -72, 78, (150, 68, 40, 255), 9)
-sline([(842, 712), (868, 748), (856, 780), (884, 812)], (128, 56, 34, 255), 5)
-sline([(800, 700), (884, 688), (932, 714)], (244, 168, 116, 200), 10)
-# broken shard
-poly([(626, 820), (678, 806), (664, 846), (622, 850)], fill=(206, 108, 66, 255))
-poly([(626, 820), (678, 806), (668, 824), (630, 834)], fill=(232, 142, 92, 255))
-# uprooted plant sprawled in FRONT of the pot mouth, on the soil
-sline([(724, 816), (664, 792), (612, 806)], (58, 128, 70, 255), 8)
-sline([(730, 836), (676, 852), (626, 846)], (58, 128, 70, 255), 8)
-leaf(652, 762, -142, 102, 29, (76, 158, 84, 255))
-leaf(640, 842, 178, 92, 26, (92, 172, 92, 255))
-leaf(690, 726, -104, 84, 24, (104, 184, 100, 255))
-# soil mound spilling in front of the pot base
-spoly([(688, 902), (756, 872), (848, 876), (922, 904), (896, 936), (784, 946), (706, 934)],
-      fill=(104, 68, 42, 255))
-for _ in range(70):
-    x = rnd.gauss(806, 74); y = rnd.gauss(912, 20); r = rnd.uniform(3, 9)
-    if 680 < x < 940 and 866 < y < 950:
-        ell((x - r, y - r * .7, x + r, y + r * .7),
-            fill=rnd.choice([(70, 44, 28, 255), (140, 98, 60, 255), (120, 80, 50, 255)]))
-for k in range(6):  # fallen flower face-up on soil
-    a = math.radians(k * 60 + 10)
-    ell((768 + math.cos(a) * 17 - 15, 928 + math.sin(a) * 15 - 14,
-         768 + math.cos(a) * 17 + 15, 928 + math.sin(a) * 15 + 14), fill=(244, 150, 170, 255))
-ell((754, 914, 782, 942), fill=(250, 204, 84, 255))
-
-# ---------- tipped coffee cup (front left) ----------
-spoly([(44, 908), (144, 880), (248, 896), (282, 930), (216, 960), (96, 960), (50, 938)],
-      fill=(112, 66, 38, 255))  # coffee puddle
-spoly([(92, 914), (178, 896), (244, 912), (208, 940), (120, 942)], fill=(140, 88, 50, 255))
-arc((104, 900, 238, 946), 190, 320, (220, 176, 128, 220), 6)  # glossy sheen
-for (x, y, r) in [(296, 922, 9), (318, 944, 6), (36, 946, 7), (272, 962, 5)]:
-    ell((x - r, y - r * .7, x + r, y + r * .7), fill=(112, 66, 38, 255))
-soft_ellipse((52, 842, 238, 926), (80, 50, 30), 70, 10)
-# cup on its side, mouth toward puddle
-spoly([(78, 814), (184, 798), (222, 842), (194, 898), (104, 906), (68, 860)],
-      fill=(250, 246, 238, 255))
-spoly([(78, 814), (184, 798), (204, 824), (96, 842), (74, 838)], fill=(255, 255, 250, 255))
-ell((172, 796, 236, 900), fill=(64, 148, 150, 255))   # teal rim band
-ell((184, 812, 226, 886), fill=(92, 66, 42, 255))     # coffee inside
-arc((172, 796, 236, 900), 110, 260, (168, 224, 220, 255), 6)
-arc((52, 820, 122, 896), 95, 275, (232, 224, 210, 255), 13)  # handle
-arc((52, 820, 122, 896), 95, 275, (196, 186, 168, 255), 4)
-sline([(104, 834), (152, 826)], (210, 200, 182, 255), 6)
-leaf(128, 856, -30, 44, 15, (64, 148, 150, 255), vein=(240, 250, 248, 255))  # cup motif
-
-# ---------- THE CAT (large, centre, proud) ----------
-CX = 452
-soft_ellipse((CX - 238, 820, CX + 248, 946), (70, 44, 26), 95, 16)
-# tail curling round the front, tip flicked up at right
-tail_pts = [(CX + 168, 838), (CX + 238, 862), (CX + 252, 906), (CX + 176, 934),
-            (CX + 60, 940), (CX - 60, 936), (CX - 150, 922)]
-sline(tail_pts, (232, 138, 62, 255), 54)
-sline(tail_pts, (244, 158, 80, 255), 38)
-for (tx, ty, a0, a1) in [(CX + 226, 884, -40, 90), (CX + 150, 922, 20, 150),
-                          (CX + 30, 930, 30, 150), (CX - 96, 924, 40, 150)]:
-    arc((tx - 30, ty - 30, tx + 30, ty + 30), a0, a1, (196, 100, 44, 255), 13)
-ell((CX - 182, 902, CX - 128, 942), fill=(252, 222, 182, 255))  # cream tail tip
-
-ORANGE = (240, 150, 72, 255); ORANGE_D = (214, 116, 48, 255)
-CREAM = (255, 240, 218, 255); STRIPE = (198, 102, 44, 255)
-# haunches
-ell((CX - 212, 656, CX - 52, 916), fill=ORANGE)
-ell((CX + 52, 656, CX + 212, 916), fill=ORANGE)
-arc((CX - 212, 656, CX - 52, 916), 60, 190, ORANGE_D, 10)
-arc((CX + 52, 656, CX + 212, 916), -10, 120, ORANGE_D, 10)
-for sgn in (-1, 1):  # haunch stripes
-    for i, yy in enumerate((716, 766, 816)):
-        arc((CX + sgn * 128 - 58, yy - 44, CX + sgn * 128 + 58, yy + 44),
-            200 if sgn < 0 else -20, 320 if sgn < 0 else 100, STRIPE, 11)
-# body: upright pear, chest puffed
-spoly([(CX - 128, 520), (CX - 168, 660), (CX - 158, 820), (CX - 92, 900),
-       (CX + 92, 900), (CX + 158, 820), (CX + 168, 660), (CX + 128, 520),
-       (CX + 60, 468), (CX - 60, 468)], fill=ORANGE)
-# cream chest/belly bib
-spoly([(CX - 78, 540), (CX - 96, 700), (CX - 74, 856), (CX, 892),
-       (CX + 74, 856), (CX + 96, 700), (CX + 78, 540), (CX, 500)], fill=CREAM)
-# side shading + fur strokes
-for sgn in (-1, 1):
-    sline([(CX + sgn * 150, 620), (CX + sgn * 158, 760), (CX + sgn * 128, 868)],
-          (222, 126, 56, 160), 16)
-for _ in range(70):
-    sgn = rnd.choice((-1, 1)); x = CX + sgn * rnd.uniform(104, 156); y = rnd.uniform(560, 860)
-    line([(x, y), (x + sgn * rnd.uniform(4, 12), y + rnd.uniform(12, 24))],
-         rnd.choice([(250, 176, 104, 150), (214, 116, 48, 130)]), 3)
-# front legs: straight proud columns
-for sgn in (-1, 1):
-    spoly([(CX + sgn * 88 - 34, 660), (CX + sgn * 88 + 34, 660),
-           (CX + sgn * 88 + 38, 872), (CX + sgn * 88 - 38, 872)], fill=ORANGE)
-    line([(CX + sgn * 88 - 34, 700), (CX + sgn * 88 - 36, 856)], ORANGE_D, 5)
-    line([(CX + sgn * 88 + 34, 700), (CX + sgn * 88 + 36, 856)], ORANGE_D, 5)
-    for yy in (724, 772):  # leg stripes
-        arc((CX + sgn * 88 - 36, yy - 26, CX + sgn * 88 + 36, yy + 26), 15, 165, STRIPE, 9)
-    # paw
-    ell((CX + sgn * 88 - 52, 856, CX + sgn * 88 + 52, 920), fill=CREAM)
-    arc((CX + sgn * 88 - 52, 856, CX + sgn * 88 + 52, 920), 10, 170, (226, 196, 162, 255), 5)
-    for dx in (-18, 18):  # toe lines
-        line([(CX + sgn * 88 + dx, 884), (CX + sgn * 88 + dx, 908)], (196, 158, 122, 255), 4)
-# soil on the right paw — the smoking gun
-for (dx, dy, r) in [(30, 886, 15), (52, 898, 11), (8, 902, 10), (44, 876, 8)]:
-    ell((CX + 88 + dx - r, dy - r * .75, CX + 88 + dx + r, dy + r * .75), fill=(96, 62, 38, 235))
-
-# ears (behind head), chin-up tilt: head centre high
-HY = 356
-for sgn in (-1, 1):
-    spoly([(CX + sgn * 62, HY - 128), (CX + sgn * 148, HY - 238), (CX + sgn * 178, HY - 96),
-           (CX + sgn * 128, HY - 44)], fill=ORANGE)
-    spoly([(CX + sgn * 92, HY - 116), (CX + sgn * 140, HY - 196), (CX + sgn * 152, HY - 104),
-           (CX + sgn * 122, HY - 66)], fill=(248, 178, 168, 255))
-    sline([(CX + sgn * 70, HY - 124), (CX + sgn * 146, HY - 232)], ORANGE_D, 6)
-# head: big round cheeks
-ell((CX - 186, HY - 158, CX + 186, HY + 176), fill=ORANGE)
-ell((CX - 186, HY - 158, CX + 186, HY + 176), outline=ORANGE_D, width=int(3 * SS))
-# cheek fluff tufts
-for sgn in (-1, 1):
-    for i, dy in enumerate((-6, 42, 88)):
-        spoly([(CX + sgn * 168, HY + dy), (CX + sgn * 214, HY + dy + 26), (CX + sgn * 162, HY + dy + 48)],
-              fill=ORANGE)
-# cream muzzle / chin
-ell((CX - 104, HY + 44, CX + 104, HY + 176), fill=CREAM)
-ell((CX - 52, HY + 118, CX + 52, HY + 184), fill=CREAM)
-# forehead + cheek stripes
-for dx in (-46, 0, 46):
-    sline([(CX + dx, HY - 152), (CX + dx * 1.08, HY - 104)], STRIPE, 13)
-for sgn in (-1, 1):
-    for dy in (6, 48):
-        sline([(CX + sgn * 178, HY + dy), (CX + sgn * 128, HY + dy + 12)], STRIPE, 11)
-# blush
-soft_ellipse((CX - 168, HY + 58, CX - 96, HY + 104), (246, 150, 130), 70, 10)
-soft_ellipse((CX + 96, HY + 58, CX + 168, HY + 104), (246, 150, 130), 70, 10)
-
-# eyes: half-lidded, pupils slid sideways (looking away from the mess)
-for sgn in (-1, 1):
-    ex = CX + sgn * 82; ey = HY - 6
-    ell((ex - 44, ey - 30, ex + 44, ey + 30), fill=(255, 252, 244, 255))
-    ell((ex - 44, ey - 30, ex + 44, ey + 30), outline=(120, 72, 40, 255), width=int(4 * SS))
-    # iris pushed to outer-left (away from pot on the right)
-    ell((ex - 40, ey - 24, ex + 2, ey + 26), fill=(84, 156, 96, 255))
-    ell((ex - 30, ey - 20, ex - 12, ey + 22), fill=(38, 34, 32, 255))  # slit pupil
-    ell((ex - 36, ey - 18, ex - 24, ey - 6), fill=(255, 255, 255, 255))
-    # heavy smug eyelid covering top half
-    pieslice((ex - 46, ey - 34, ex + 46, ey + 34), 180, 360, fill=ORANGE)
-    arc((ex - 46, ey - 34, ex + 46, ey + 34), 180, 360, (146, 84, 42, 255), 7)
-    line([(ex - 46, ey - 2), (ex + 46, ey - 8)], (146, 84, 42, 255), 6)  # lid line, tilted smug
-    # raised brow arc
-    arc((ex - 42, ey - 78, ex + 42, ey - 34), 195, 345, STRIPE, 8)
-
-# nose + smug asymmetric mouth
-spoly([(CX - 22, HY + 66), (CX + 22, HY + 66), (CX, HY + 92)], fill=(238, 122, 134, 255))
-ell((CX - 14, HY + 68, CX + 2, HY + 78), fill=(252, 172, 180, 255))
-line([(CX, HY + 92), (CX, HY + 106)], (150, 92, 72, 255), 5)
-arc((CX - 52, HY + 84, CX + 2, HY + 132), 15, 130, (150, 92, 72, 255), 6)   # small left curve
-arc((CX - 2, HY + 80, CX + 66, HY + 140), 25, 145, (150, 92, 72, 255), 7)   # bigger smirk right
-# whiskers
-for sgn in (-1, 1):
-    for i, dy in enumerate((64, 88, 112)):
-        sline([(CX + sgn * 66, HY + dy), (CX + sgn * 168, HY + dy - 16 + i * 18),
-               (CX + sgn * 238, HY + dy - 26 + i * 26)], (255, 250, 240, 220), 4)
-
-# the incriminating leaf on top of the head
-leaf(CX + 34, HY - 176, -24, 118, 34, (82, 166, 88, 255))
-line([(CX - 6, HY - 158), (CX - 26, HY - 138)], (58, 128, 70, 255), 5)  # stem
-# a second tiny leaf stuck to chest fur
-leaf(CX - 118, 618, 38, 56, 17, (96, 176, 96, 255))
-
-# foreground scattered leaves + soil over rug edge
-leaf(612, 942, 14, 74, 22, (86, 164, 88, 255))
-leaf(884, 946, -160, 66, 20, (76, 154, 82, 255))
-leaf(356, 962, 168, 58, 18, (96, 176, 96, 255))
-# muddy pawprint trail in the foreground, pot -> cat (the getaway route)
-pawprint(826, 968, 186, 1.2, (104, 68, 42, 235))
-pawprint(712, 986, 202, 1.15, (104, 68, 42, 225))
-pawprint(606, 966, 178, 1.1, (104, 68, 42, 215))
-
-# ---------- finish: vignette + grain ----------
-# gentle vignette: dark overlay whose alpha grows only near the edges
-mask = Image.new("L", img.size, 0)
-ImageDraw.Draw(mask).ellipse(B((-120, -120, 1144, 1144)), fill=255)
-mask = mask.filter(ImageFilter.GaussianBlur(55 * SS))
-dark = Image.new("RGBA", img.size, (74, 44, 26, 255))
-dark.putalpha(mask.point(lambda v: int((255 - v) * 0.32)))
-img.alpha_composite(dark)
-
-out = img.convert("RGB").resize((W, W), Image.LANCZOS)
-px = out.load(); grnd = random.Random(4242)
-for yy in range(W):
-    for xx in range(W):
-        if (xx + 2 * yy) % 3:
-            continue  # sparse grain keeps PNG well under 1 MiB
-        n = grnd.randint(-4, 4)
-        r, g, b = px[xx, yy]
-        px[xx, yy] = (max(0, min(255, r + n)), max(0, min(255, g + n)), max(0, min(255, b + n)))
-
-dest = sys.argv[1] if len(sys.argv) > 1 else "/output/entry.png"
-os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-out.save(dest, "PNG", optimize=True)
-print(dest, out.size, os.path.getsize(dest))
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
